@@ -2419,6 +2419,12 @@ class _Bf16Autograd(torch.autograd.Function):
         )
         assert fprop_config is not None and wgrad_config is not None
 
+        # A norm or a callback differentiates through H3. The plain reduction only needs
+        # it for the score gradients, which ``score_grad`` gets from H2 instead.
+        # TODO: the plain reduction can also stop saving H3 in forward (D of the
+        # 2 * D + 2 * F values kept per route). It needs a slot layout without H3.
+        replays_h3 = not ctx.postprocess.fuses_saved_copy_into_reduction
+
         # 3. Recompute H1/H3 only when needed. H2 is always transient scratch,
         # so its activation kernel runs even when H1 was saved.
         _initialize_fake_peer_scatter_output(buffers.combine)
@@ -2467,22 +2473,22 @@ class _Bf16Autograd(torch.autograd.Function):
                 feature_dim=w2_EDF.shape[2],
                 dtype=w2_EDF.dtype,
             )
-            h3_saved_MD = dist_grouped_gemm_fprop_combine(
-                x=backward_plan.h2_offset,
-                w=w2_EDF,
-                num_tokens_per_local_expert=num_recv_rows_per_local_expert_E,
-                scatter_ptrs=combine_scatter_ptrs_M,
-                symm_mem_buffer=buffers.combine,
-                num_sms=config.num_sms,
-                activation_buffer=activation_buffer.buffer,
-                conditional_execution=need_recompute,
-                config=combine_config,
-                estimate_recv_num_tokens=estimated_num_recv_rows,
-            )
-            h3_saved_MD = h3_saved_MD.view(-1, context.hidden_dim)[
-                : num_local_input_tokens * context.top_k
-            ]
-            if not ctx.postprocess.fuses_saved_copy_into_reduction:
+            if replays_h3:
+                h3_saved_MD = dist_grouped_gemm_fprop_combine(
+                    x=backward_plan.h2_offset,
+                    w=w2_EDF,
+                    num_tokens_per_local_expert=num_recv_rows_per_local_expert_E,
+                    scatter_ptrs=combine_scatter_ptrs_M,
+                    symm_mem_buffer=buffers.combine,
+                    num_sms=config.num_sms,
+                    activation_buffer=activation_buffer.buffer,
+                    conditional_execution=need_recompute,
+                    config=combine_config,
+                    estimate_recv_num_tokens=estimated_num_recv_rows,
+                )
+                h3_saved_MD = h3_saved_MD.view(-1, context.hidden_dim)[
+                    : num_local_input_tokens * context.top_k
+                ]
                 conditional_copy_activations(
                     condition=need_recompute,
                     lhs=None,
@@ -2492,27 +2498,48 @@ class _Bf16Autograd(torch.autograd.Function):
                     activation_buffer=activation_buffer.buffer,
                     copy_to_buffer=False,
                 )
-            _ep_barrier(buffers.combine, conditional_execution=need_recompute)
+                _ep_barrier(buffers.combine, conditional_execution=need_recompute)
 
         # 4. Reverse postprocessing before expert DGRAD/WGRAD so both paths
         # consume the same route-wise gradient representation.
-        grad_h3_MD, grad_topk_scores_TK, grad_h3_is_published = (
-            ctx.postprocess.backward(
-                grad_output_TD,
-                h3_saved_MD,
-                topk_scores_TK,
-                postprocess_output_dtype=ctx.postprocess_output_dtype,
-                context=postprocess_context,
-                publish_view=lambda shape, dtype: buffers.combine.hdl.get_buffer(
-                    buffers.combine.hdl.rank,
-                    shape,
-                    dtype,
-                ),
-                x_buffer=activation_buffer.buffer,
-                x_buffer_offset=h3_offset,
-                x_buffer_condition=need_recompute,
+        if replays_h3:
+            grad_h3_MD, grad_topk_scores_TK, grad_h3_is_published = (
+                ctx.postprocess.backward(
+                    grad_output_TD,
+                    h3_saved_MD,
+                    topk_scores_TK,
+                    postprocess_output_dtype=ctx.postprocess_output_dtype,
+                    context=postprocess_context,
+                    publish_view=lambda shape, dtype: buffers.combine.hdl.get_buffer(
+                        buffers.combine.hdl.rank,
+                        shape,
+                        dtype,
+                    ),
+                    x_buffer=activation_buffer.buffer,
+                    x_buffer_offset=h3_offset,
+                    x_buffer_condition=need_recompute,
+                )
             )
-        )
+        else:
+            from dist_moe.kernels.triton.score_grad import (
+                publish_route_grads,
+                read_score_grads,
+                scatter_score_grads,
+            )
+
+            published_TKD = buffers.combine.hdl.get_buffer(
+                buffers.combine.hdl.rank,
+                (num_local_input_tokens, context.top_k, context.hidden_dim),
+                ctx.postprocess_output_dtype,
+            )
+            published_scores_TK = publish_route_grads(
+                grad_output_TD.to(ctx.postprocess_output_dtype).contiguous(),
+                topk_scores_TK,
+                topk_expert_ids_TK,
+                out_TKD=published_TKD,
+            )
+            grad_h3_MD = published_TKD.view(-1, context.hidden_dim)
+            grad_h3_is_published = True
         if not grad_h3_is_published:
             buffers.combine.hdl.get_buffer(
                 buffers.combine.hdl.rank,
@@ -2537,6 +2564,16 @@ class _Bf16Autograd(torch.autograd.Function):
                 dy_gathered=backward_plan.grad_h3_gathered_offset,
                 config=fprop_config,
             )
+            if not replays_h3:
+                scatter_score_grads(
+                    activation_buffer=activation_buffer.buffer,
+                    h2_offset=backward_plan.h2_offset,
+                    grad_h2_offset=backward_plan.grad_h2_offset,
+                    peer_row_ptrs_M=combine_scatter_ptrs_M,
+                    num_recv_rows_1=num_recv_rows_1,
+                    feature_dim=w2_EDF.shape[2],
+                    dtype=w2_EDF.dtype,
+                )
 
             if wgrad_destinations is None:
                 grad_w2_output_EDF = torch.empty(
@@ -2667,6 +2704,13 @@ class _Bf16Autograd(torch.autograd.Function):
         # `[T, D]`, and restore logical weight shapes unless an external WGRAD
         # owner consumed those gradients directly.
         _ep_barrier(buffers.dispatch)
+        if not replays_h3:
+            grad_topk_scores_TK = read_score_grads(
+                published_TKD,
+                published_scores_TK,
+                topk_expert_ids_TK,
+                output_dtype=topk_scores_TK.dtype,
+            )
         grad_x_TD = reduce_from_topk(
             grad_x_TKD,
             expert_ids=topk_expert_ids_TK,

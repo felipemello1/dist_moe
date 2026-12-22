@@ -331,13 +331,13 @@ weights.
 | Order | API or kernel | Reads | Writes | Residency and lifetime | Synchronization |
 | ---: | --- | --- | --- | --- | --- |
 | 1 | `get_backward_plan()` | saved forward offsets and planner state | saved-or-scratch offsets for this layer | device-only planner decision | launch ordered; no host read |
-| 2 | conditional FC13/W2 recompute plus standalone SwiGLU | saved `x` or `h1` and fixed scratch offsets | reconstructed intermediates and fresh scratch `h2` | fixed launches; GEMMs are device-predicated, SwiGLU always runs | conditional peer publication and barrier |
-| 3 | postprocess backward / `broadcast_and_scale()` | `grad_output_TD`, router scores, and `h3` | BF16 `grad_h3` in symmetric combine HBM plus `grad_topk_scores_TK` | peer-visible until W2 DGRAD completes | combine barrier precedes peer reads |
-| 4 | `dist_grouped_gemm_dgrad_dispatch()` | peer `grad_h3` rows and W2 | BF16 `grad_h2` and gathered `grad_h3` | shared scratch | pointer-driven peer reads |
+| 2 | conditional FC13 recompute (and W2, when a norm or callback needs `h3`) plus standalone SwiGLU | saved `x` or `h1` and fixed scratch offsets | reconstructed intermediates and fresh scratch `h2` | fixed launches; GEMMs are device-predicated, SwiGLU always runs | conditional peer publication and barrier |
+| 3 | `publish_route_grads()`, or the postprocess backward with a norm or callback | `grad_output_TD` and router scores; the postprocess backward also reads `h3` | BF16 `grad_h3` in symmetric combine HBM; the postprocess backward also returns `grad_topk_scores_TK` | peer-visible until W2 DGRAD completes | combine barrier precedes peer reads |
+| 4 | `dist_grouped_gemm_dgrad_dispatch()`, then `scatter_score_grads()` without a norm or callback | peer `grad_h3` rows and W2; then `h2` and `grad_h2` | BF16 `grad_h2` and gathered `grad_h3`; then `<h2, grad_h2>` in the first 4 bytes of each peer row | shared scratch; the peer rows keep the number until step 8 | pointer-driven peer reads; each row has one reader and one writer |
 | 5 | `grouped_gemm_wgrad()` | `grad_h3` and `h2` offsets | W2 gradient | caller-selected BF16/FP32 output or owned destination | same-stream dependency |
 | 6 | `dist_grouped_gemm_dgrad_swiglu_bwd_combine()` when `F % 256 == 0` | `grad_h2`, `h1`, and W13 | planned BF16 `grad_h1` plus peer route input gradients | existing scratch and symmetric dispatch HBM | producer counters order SwiGLU stores before W13 TMA reads |
 | 7 | otherwise `swiglu_bwd()` then `dist_grouped_gemm_dgrad_combine()` | the same inputs | the same `grad_h1` and peer destinations | the same planned storage | same-stream dependency; scatter precedes the dispatch barrier |
-| 8 | `grouped_gemm_wgrad()` + `reduce_from_topk()` | `grad_h1`, `x_gathered`, and peer route gradients | W13 gradient and BF16 `grad_x_TD` | gradient outputs returned to autograd | reduction follows the dispatch barrier |
+| 8 | `grouped_gemm_wgrad()` + `reduce_from_topk()` | `grad_h1`, `x_gathered`, and peer route gradients | W13 gradient and BF16 `grad_x_TD`; `read_score_grads()` returns `grad_topk_scores_TK` | gradient outputs returned to autograd | both reads follow the dispatch barrier |
 
 ### 1. Resolve the backward plan and optional recompute
 
@@ -350,7 +350,8 @@ launches the fixed recompute sequence:
    `x_gathered/h1` without forward activation fusion.
 3. Standalone `swiglu_fwd()` always recreates scratch `h2` from the selected
    saved or recomputed `h1`.
-4. Conditional `dist_grouped_gemm_fprop_combine()` recreates `h3`.
+4. With a norm or callback, conditional `dist_grouped_gemm_fprop_combine()`
+   recreates `h3`.
 
 The host never reads `need_recompute`. FC13 and W2 recompute launches are
 device-predicated no-ops when their state was saved, but SwiGLU must still
@@ -361,9 +362,12 @@ saved-state decision or new activation allocation occurs during graph replay.
 
 ### 2. Router-score gradient and route output gradient
 
-Without postprocessing, `broadcast_and_scale()` combines `grad_output`,
-`topk_scores`, and saved or recomputed `h3`. It publishes BF16 `grad_h3` in
-symmetric combine HBM and returns `grad_topk_scores`. A direct callback is
+Without postprocessing, `publish_route_grads()` writes `topk_scores * grad_output`
+as BF16 `grad_h3` in symmetric combine HBM. The score gradient needs no `h3`:
+`<h3, grad_output> = <h2, W2^T grad_output> = <h2, grad_h2> / score`. After W2
+DGRAD, `scatter_score_grads()` computes that inner product for each received row
+and writes it into the row's first 4 bytes. `read_score_grads()` divides by the
+score after the final dispatch barrier. A direct callback is
 replayed under autograd to recover its input gradient. `dist_moe.RMSNormPostprocess`
 uses the matching fused backward to produce both the normalization gradient and
 router-score gradient, then publishes the same `grad_h3` contract.
