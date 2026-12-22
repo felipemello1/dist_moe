@@ -263,7 +263,8 @@ class _ResolvedExpertsPostprocess:
     `RMSNormPostprocess`) onto one of three variants of this structure, each a
     straight-line implementation. Backends make exactly two calls —
     ``forward`` and ``backward`` — and never branch on whether the norm is
-    fused with the reduction.
+    fused with the reduction. The BF16 backward skips ``backward`` when
+    ``backward_needs_h3`` is False.
 
     ``forward(h3, scores, *, output_dtype, save, save_requires_copy,
     save_buffer, save_offset, save_condition)`` returns
@@ -294,6 +295,9 @@ class _ResolvedExpertsPostprocess:
     # backward reads the reduction input straight from an aliased buffer (the
     # postprocess-free variant). Callers use it to decide buffer staging.
     fuses_saved_copy_into_reduction: bool = False
+    # False when backward uses H3 only for the score gradients. The BF16 backward
+    # then gets them from H2 (kernels/triton/score_grad.py) and never rebuilds H3.
+    backward_needs_h3: bool = True
 
 
 def _validate_experts_output_postprocess_type(
@@ -955,6 +959,7 @@ def _resolve_reduction_only(
         backward=backward,
         includes_scale_and_sum=False,
         fuses_saved_copy_into_reduction=True,
+        backward_needs_h3=False,
     )
 
 
