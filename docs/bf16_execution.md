@@ -367,8 +367,10 @@ as BF16 `grad_h3` in symmetric combine HBM. The score gradient needs no `h3`:
 `<h3, grad_output> = <h2, W2^T grad_output> = <h2, grad_h2> / score`. After W2
 DGRAD, `scatter_score_grads()` computes that inner product for each received row
 and writes it into the row's first 4 bytes. `read_score_grads()` divides by the
-score after the final dispatch barrier. A direct callback is
-replayed under autograd to recover its input gradient. `dist_moe.RMSNormPostprocess`
+score after the final dispatch barrier. A score closer to 0 than `2^-60` is
+published as `2^-60`, because a row of zeros could not give the score gradient
+back. This adds only about `1e-18 * grad_output` to the other gradients. A direct
+callback is replayed under autograd to recover its input gradient. `dist_moe.RMSNormPostprocess`
 uses the matching fused backward to produce both the normalization gradient and
 router-score gradient, then publishes the same `grad_h3` contract.
 

@@ -398,15 +398,17 @@ def _triton_scale_and_sum(  # noqa: C901
 def broadcast_and_scale(
     dy: torch.Tensor,  # [T, D]
     scale: torch.Tensor,  # [T, K]
-    x: torch.Tensor,  # [T, K, D]
+    x: torch.Tensor | None,  # [T, K, D], or None to skip the scale gradients
     expert_ids: torch.Tensor | None = None,  # optional [T, K]
     output_dtype: torch.dtype | None = None,
     dx: torch.Tensor | None = None,  # optional preallocated [T, K, D]
     x_buffer: torch.Tensor | None = None,
     x_buffer_offset: torch.Tensor | None = None,
     x_buffer_condition: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Broadcast pre dispatch gradients, scale them, and calculate scale gradients.
+
+    With ``x=None`` it only broadcasts and scales, and returns ``(dx, None)``.
 
     If `dx` is supplied, it must be disjoint from `x` or exactly alias `x`.
     Partial/offset overlap is unsupported.
@@ -417,8 +419,8 @@ def broadcast_and_scale(
     # Check dtypes
     dy_dtype = dy.dtype
     scale_dtype = scale.dtype
-    x_dtype = x.dtype
     dx_dtype = output_dtype if output_dtype is not None else dy_dtype
+    x_dtype = x.dtype if x is not None else dx_dtype
     assert dy_dtype in (torch.float16, torch.bfloat16, torch.float32), (
         f"{dy_dtype=} not supported"
     )
@@ -433,51 +435,55 @@ def broadcast_and_scale(
     # Check shape
     T, D = dy.shape
     T_, K = scale.shape
-    T__, K_, D_ = x.shape
     assert T == T_
-    assert T == T__
-    assert D == D_
-    assert K == K_
+    if x is not None:
+        assert x.shape == (T, K, D)
 
     # Check strides
     assert dy.is_contiguous()
     assert scale.is_contiguous()
-    assert x.is_contiguous()
+    if x is not None:
+        assert x.is_contiguous()
     if expert_ids is not None:
         if expert_ids.shape != (T, K) or expert_ids.dtype not in (
             torch.int32,
             torch.int64,
         ):
             raise ValueError("expert_ids must have shape [T, K] and int32/int64 dtype")
-        if not expert_ids.is_contiguous() or expert_ids.device != x.device:
+        if not expert_ids.is_contiguous() or expert_ids.device != dy.device:
             raise ValueError("expert_ids must be contiguous on the input device")
     read_x_from_buffer = _validate_activation_buffer_args(
         activation_buffer=x_buffer,
         activation_offset=x_buffer_offset,
         condition=x_buffer_condition,
-        device=x.device,
+        device=dy.device,
     )
 
     dx_shape = (T, K, D)
     x_dx_exact_alias = False
     if dx is None:
-        dx = torch.empty(dx_shape, device=x.device, dtype=dx_dtype)
+        dx = torch.empty(dx_shape, device=dy.device, dtype=dx_dtype)
     else:
         assert dx.shape == dx_shape
         assert dx.dtype == dx_dtype
-        assert dx.device == x.device
+        assert dx.device == dy.device
         assert dx.is_contiguous()
-        x_start = x.data_ptr()
-        x_end = x_start + x.numel() * x.element_size()
-        dx_start = dx.data_ptr()
-        dx_end = dx_start + dx.numel() * dx.element_size()
-        x_dx_exact_alias = x_start == dx_start and x_end == dx_end
-        x_dx_overlap = x_start < dx_end and dx_start < x_end
-        assert x_dx_exact_alias or not x_dx_overlap, (
-            "`dx` must be disjoint from `x` or exactly alias `x`; "
-            "partial/offset overlap is unsupported"
-        )
-    dscale = torch.empty((T, K), device=x.device, dtype=scale_dtype)
+        if x is not None:
+            x_start = x.data_ptr()
+            x_end = x_start + x.numel() * x.element_size()
+            dx_start = dx.data_ptr()
+            dx_end = dx_start + dx.numel() * dx.element_size()
+            x_dx_exact_alias = x_start == dx_start and x_end == dx_end
+            x_dx_overlap = x_start < dx_end and dx_start < x_end
+            assert x_dx_exact_alias or not x_dx_overlap, (
+                "`dx` must be disjoint from `x` or exactly alias `x`; "
+                "partial/offset overlap is unsupported"
+            )
+    dscale = (
+        torch.empty((T, K), device=dy.device, dtype=scale_dtype)
+        if x is not None
+        else None
+    )
 
     # Check if we can use triton
     NUM_ELEMS = 8192

@@ -2299,6 +2299,10 @@ class _BlockScaledAutograd(torch.autograd.Function):
                         model_config.dtype,
                     )
                     # Training also emits the column-quantized WGRAD operand.
+                    # TODO: the plain reduction rebuilds H3 here only for the score gradients,
+                    # which the BF16 backward gets from H2 (kernels/triton/score_grad.py).
+                    # This launch also quantizes H2 for W2 WGRAD, so skipping it needs a
+                    # quantize-only kernel and its own numerics check.
                     recomputed_combine = dist_blockscaled_grouped_gemm_fprop_swiglu_fwd_combine(
                         h1_M2F=h1_placeholder,
                         w=w2_handle.blockscaled.w_q_fprop,

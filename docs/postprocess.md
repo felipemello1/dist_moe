@@ -228,7 +228,8 @@ schedule. No new output destination or saved-state owner is introduced.
 
 If the planner selects recomputation, W13, SwiGLU, and W2 reconstruct `h3_MD` in
 shared scratch before postprocess backward. If it selects saved activations,
-`h3_MD` is read from the selected activation slot. Backward always uses the
+`h3_MD` is read from the selected activation slot. BF16 plain reduction does
+neither: its backward does not need `h3_MD`. Backward always uses the
 physical slot ID in the matching forward's produced planner state, even if a
 later pipeline stage changes the context's current selection.
 
@@ -248,7 +249,10 @@ The resolved postprocess returns three values:
 ```
 
 - Plain reduction broadcasts `grad_output_TD` through router scores and can
-  publish `grad_h3` directly into the symmetric combine buffer.
+  publish `grad_h3` directly into the symmetric combine buffer. BF16 skips this
+  postprocess backward: it publishes the same `grad_h3` and gets the score
+  gradients from `h2` after W2 DGRAD. See
+  [the BF16 guide](bf16_execution.md#2-router-score-gradient-and-route-output-gradient).
 - A callable replays the callback on detached `h3_MD`, differentiates the callback
   and reduction with autograd, and returns an unpublished `grad_h3`.
 - Fused RMSNorm consumes `h3_MD`, optional saved `rstd_TK`, scores, and

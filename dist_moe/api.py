@@ -2381,6 +2381,11 @@ class _Bf16Autograd(torch.autograd.Function):
         from dist_moe.kernels.native_combine_swiglu import (
             native_swiglu_bwd_col_multiple,
         )
+        from dist_moe.kernels.triton.score_grad import (
+            publish_route_grads,
+            read_score_grads,
+            scatter_score_grads,
+        )
 
         # 2. Rebuild typed plan views from saved scalar offsets, then let the
         # device planner choose saved versus recomputed intermediates without
@@ -2423,7 +2428,7 @@ class _Bf16Autograd(torch.autograd.Function):
         # it for the score gradients, which ``score_grad`` gets from H2 instead.
         # TODO: the plain reduction can also stop saving H3 in forward (D of the
         # 2 * D + 2 * F values kept per route). It needs a slot layout without H3.
-        replays_h3 = not ctx.postprocess.fuses_saved_copy_into_reduction
+        needs_h3 = ctx.postprocess.backward_needs_h3
 
         # 3. Recompute H1/H3 only when needed. H2 is always transient scratch,
         # so its activation kernel runs even when H1 was saved.
@@ -2473,7 +2478,7 @@ class _Bf16Autograd(torch.autograd.Function):
                 feature_dim=w2_EDF.shape[2],
                 dtype=w2_EDF.dtype,
             )
-            if replays_h3:
+            if needs_h3:
                 h3_saved_MD = dist_grouped_gemm_fprop_combine(
                     x=backward_plan.h2_offset,
                     w=w2_EDF,
@@ -2489,20 +2494,21 @@ class _Bf16Autograd(torch.autograd.Function):
                 h3_saved_MD = h3_saved_MD.view(-1, context.hidden_dim)[
                     : num_local_input_tokens * context.top_k
                 ]
-                conditional_copy_activations(
-                    condition=need_recompute,
-                    lhs=None,
-                    lhs_offset=None,
-                    rhs=h3_saved_MD,
-                    rhs_offset=h3_offset,
-                    activation_buffer=activation_buffer.buffer,
-                    copy_to_buffer=False,
-                )
+                if not ctx.postprocess.fuses_saved_copy_into_reduction:
+                    conditional_copy_activations(
+                        condition=need_recompute,
+                        lhs=None,
+                        lhs_offset=None,
+                        rhs=h3_saved_MD,
+                        rhs_offset=h3_offset,
+                        activation_buffer=activation_buffer.buffer,
+                        copy_to_buffer=False,
+                    )
                 _ep_barrier(buffers.combine, conditional_execution=need_recompute)
 
         # 4. Reverse postprocessing before expert DGRAD/WGRAD so both paths
         # consume the same route-wise gradient representation.
-        if replays_h3:
+        if needs_h3:
             grad_h3_MD, grad_topk_scores_TK, grad_h3_is_published = (
                 ctx.postprocess.backward(
                     grad_output_TD,
@@ -2521,18 +2527,12 @@ class _Bf16Autograd(torch.autograd.Function):
                 )
             )
         else:
-            from dist_moe.kernels.triton.score_grad import (
-                publish_route_grads,
-                read_score_grads,
-                scatter_score_grads,
-            )
-
             published_TKD = buffers.combine.hdl.get_buffer(
                 buffers.combine.hdl.rank,
                 (num_local_input_tokens, context.top_k, context.hidden_dim),
                 ctx.postprocess_output_dtype,
             )
-            published_scores_TK = publish_route_grads(
+            published_scale_TK = publish_route_grads(
                 grad_output_TD.to(ctx.postprocess_output_dtype).contiguous(),
                 topk_scores_TK,
                 topk_expert_ids_TK,
@@ -2564,12 +2564,14 @@ class _Bf16Autograd(torch.autograd.Function):
                 dy_gathered=backward_plan.grad_h3_gathered_offset,
                 config=fprop_config,
             )
-            if not replays_h3:
+
+            if not needs_h3:
+                _initialize_fake_peer_scatter_output(buffers.combine)
                 scatter_score_grads(
                     activation_buffer=activation_buffer.buffer,
                     h2_offset=backward_plan.h2_offset,
                     grad_h2_offset=backward_plan.grad_h2_offset,
-                    peer_row_ptrs_M=combine_scatter_ptrs_M,
+                    scatter_ptrs_M=combine_scatter_ptrs_M,
                     num_recv_rows_1=num_recv_rows_1,
                     feature_dim=w2_EDF.shape[2],
                     dtype=w2_EDF.dtype,
@@ -2704,10 +2706,14 @@ class _Bf16Autograd(torch.autograd.Function):
         # `[T, D]`, and restore logical weight shapes unless an external WGRAD
         # owner consumed those gradients directly.
         _ep_barrier(buffers.dispatch)
-        if not replays_h3:
+
+        # This barrier also publishes the combine rows: its release and acquire have
+        # system scope (`.sys`), so they order every rank's earlier writes, in any
+        # buffer. The peers' `scatter_score_grads` writes are visible here, not before.
+        if not needs_h3:
             grad_topk_scores_TK = read_score_grads(
                 published_TKD,
-                published_scores_TK,
+                published_scale_TK,
                 topk_expert_ids_TK,
                 output_dtype=topk_scores_TK.dtype,
             )

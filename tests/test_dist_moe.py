@@ -8,6 +8,7 @@
 
 import dataclasses
 import datetime
+import itertools
 import tempfile
 import threading
 import types
@@ -75,7 +76,10 @@ from dist_moe.kernels import (
     inference_config as inference_config_impl,
     mega_blockscaled_grouped_gemm as mega_impl,
 )
-from dist_moe.kernels.triton import swiglu as swiglu_impl
+from dist_moe.kernels.triton import (
+    score_grad as score_grad_impl,
+    swiglu as swiglu_impl,
+)
 from dist_moe.kernels.triton.broadcast_n_reduction import scale_and_sum
 from torch._higher_order_ops.effects import has_effects
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -131,6 +135,138 @@ def _cosine_similarity(actual: torch.Tensor, expected: torch.Tensor) -> float:
             dim=0,
         ).detach()
     )
+
+
+def _score_grad_atol(expected: torch.Tensor) -> float:
+    """Return the elementwise tolerance for BF16 score gradients: 2% of their RMS.
+
+    BF16 rounding of ``score * grad_output`` and of ``grad_h2`` adds noise of
+    about 0.3% of the RMS to every entry, whatever the entry's own size.
+
+    Args:
+        expected: Reference score gradients.
+
+    Returns:
+        Absolute tolerance as a Python float.
+    """
+    return 2e-2 * float(expected.float().square().mean().sqrt())
+
+
+def _check_score_grads_match_h3_replay(case: unittest.TestCase) -> None:
+    """Compare the BF16 backward with one that rebuilds H3, on the same inputs.
+
+    The rebuilt H3 gives ``<h3, grad_output>`` directly, for any score. It must
+    match the value read from H2 within ``_score_grad_atol``, also for valid
+    routes with score 0 or 1e-33. The output and the other gradients must be
+    bitwise equal while no score is that small. ``-1`` routes must get exactly 0.
+
+    F = 768 masks part of one kernel block; F = 1536 needs a second block.
+
+    Args:
+        case: Running test, inside an initialized process group.
+    """
+    rank, world_size = dist.get_rank(), dist.get_world_size()
+    num_tokens, hidden_dim, num_experts, top_k = 64, 256, 8, 3
+    num_local_experts = num_experts // world_size
+    generator = torch.Generator(device="cuda").manual_seed(100 + rank)
+
+    def randn(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, device="cuda", generator=generator)
+
+    logits_TE = randn(num_tokens, num_experts)
+    ids_TK = logits_TE.topk(top_k, dim=-1).indices
+    normal_scores_TK = logits_TE.softmax(-1).gather(1, ids_TK)
+    ids_TK[0, 0] = ids_TK[5:9, 1] = -1
+    small_scores_TK = normal_scores_TK.clone()
+    small_scores_TK[1, 0] = 0
+    small_scores_TK[2, 0] = 1e-33
+
+    x_TD = randn(num_tokens, hidden_dim).bfloat16()
+    # A mean loss gives gradients this small. The product with score 1e-33 underflows BF16.
+    grad_output_TD = (randn(num_tokens, hidden_dim) * 1e-9).bfloat16()
+    resolve_postprocess = api_impl._resolve_experts_output_postprocess_fn
+
+    def resolve_with_h3(*args: Any, **kwargs: Any) -> Any:
+        return dataclasses.replace(
+            resolve_postprocess(*args, **kwargs), backward_needs_h3=True
+        )
+
+    for intermediate_dim, save_activations in itertools.product(
+        (768, 1536), (False, True)
+    ):
+        w13_EFD = (
+            randn(num_local_experts, 2 * intermediate_dim, hidden_dim)
+            * hidden_dim**-0.5
+        ).bfloat16()
+        w2_EDF = (
+            randn(num_local_experts, hidden_dim, intermediate_dim)
+            * intermediate_dim**-0.5
+        ).bfloat16()
+        config = dist_moe.Config(
+            max_num_local_input_tokens=num_tokens,
+            hidden_dim=hidden_dim,
+            intermediate_dim=intermediate_dim,
+            top_k=top_k,
+            num_experts=num_experts,
+            max_moe_layers_per_activation_slot=1,
+            device_scratch_capacity_factor=float(world_size),
+            wgrad_dtype=torch.float32,
+        )
+        if save_activations:
+            memory_plan = dist_moe.plan_memory(config, ep_size=world_size)
+            config = dataclasses.replace(
+                config,
+                activation_slot_bytes=memory_plan.maximum_useful_activation_slot_bytes,
+            )
+        context = dist_moe.create_context(group=dist.group.WORLD, config=config)
+
+        for scores_TK in (normal_scores_TK, small_scores_TK):
+            results = []
+            for resolve in (resolve_postprocess, resolve_with_h3):
+                inputs = [
+                    tensor.clone().requires_grad_()
+                    for tensor in (x_TD, scores_TK, w13_EFD, w2_EDF)
+                ]
+                with (
+                    mock.patch.object(
+                        api_impl, "_resolve_experts_output_postprocess_fn", resolve
+                    ),
+                    mock.patch.object(
+                        score_grad_impl,
+                        "scatter_score_grads",
+                        wraps=score_grad_impl.scatter_score_grads,
+                    ) as scatter,
+                ):
+                    output_TD = dist_moe.routed_experts(
+                        inputs[0], ids_TK, *inputs[1:], context
+                    )
+                    output_TD.backward(grad_output_TD)
+                case.assertEqual(
+                    scatter.call_count, int(resolve is not resolve_with_h3)
+                )
+                results.append((output_TD.detach(), *(t.grad for t in inputs)))
+
+            with case.subTest(
+                rank=rank,
+                intermediate_dim=intermediate_dim,
+                save_activations=save_activations,
+                small_scores=scores_TK is small_scores_TK,
+            ):
+                actual, expected = results
+                torch.testing.assert_close(
+                    actual[2],
+                    expected[2],
+                    rtol=3e-2,
+                    atol=_score_grad_atol(expected[2]),
+                )
+                case.assertEqual(torch.count_nonzero(actual[2][ids_TK < 0]).item(), 0)
+                case.assertEqual(torch.count_nonzero(actual[2][1:3, 0]).item(), 2)
+                if scores_TK is normal_scores_TK:
+                    for index in (0, 1, 3, 4):
+                        torch.testing.assert_close(
+                            actual[index], expected[index], rtol=0, atol=0
+                        )
+        context.close()
 
 
 def _run_two_rank_test(rank: int, test_name: str, rendezvous_file: str) -> None:
@@ -2318,6 +2454,12 @@ class DistMoeKernelTest(unittest.TestCase):
                     weights,
                 )
                 self.assertEqual(len(actual), len(expected))
+                # Nothing writes the rows of the virtual peer's experts.
+                is_peer_route_TK = topk_expert_ids_TK >= num_experts // 2
+                for score_grad_TK in actual[2:]:
+                    self.assertEqual(
+                        torch.count_nonzero(score_grad_TK[is_peer_route_TK]).item(), 0
+                    )
                 for actual_tensor, expected_tensor in zip(
                     actual,
                     expected,
@@ -3305,7 +3447,12 @@ class DistMoeKernelTest(unittest.TestCase):
                             actual.grad,
                             expected.grad,
                             rtol=3e-2,
-                            atol=1.0 if name in ("w13", "w2") else 3e-2,
+                            atol={
+                                "x": 3e-2,
+                                "scores": _score_grad_atol(expected.grad),
+                                "w13": 1.0,
+                                "w2": 1.0,
+                            }[name],
                         )
                     else:
                         grad_tolerance = _blockscaled_tolerance(
@@ -4188,7 +4335,11 @@ class DistMoeKernelTest(unittest.TestCase):
                 tensor.grad,
                 reference_tensor.grad,
                 rtol=2e-2,
-                atol=2e-2,
+                atol=(
+                    _score_grad_atol(reference_tensor.grad)
+                    if name == "topk_scores"
+                    else 2e-2
+                ),
             )
 
     def test_bf16_registered_rmsnorm_backward_matches_reference(self) -> None:
@@ -4744,11 +4895,12 @@ class DistMoeKernelTest(unittest.TestCase):
 
         torch.testing.assert_close(actual_TD, expected_TD, rtol=2e-2, atol=2e-2)
         for actual, expected in zip(inputs, reference_inputs, strict=True):
+            is_score = actual is topk_scores_TK
             torch.testing.assert_close(
                 actual.grad,
                 expected.grad,
                 rtol=3e-2,
-                atol=3e-2,
+                atol=_score_grad_atol(expected.grad) if is_score else 3e-2,
             )
         self.assertEqual(
             context.activation_buffer.buffer_offsets[1],
@@ -5696,15 +5848,15 @@ class DistMoeKernelTest(unittest.TestCase):
             expected_grad = expected_tensor.grad
             self.assertIsNotNone(actual_grad, f"missing {name} gradient")
             self.assertIsNotNone(expected_grad, f"missing reference {name} gradient")
-            # A score gradient is one inner product, so its BF16 rounding shows in single entries.
-            if name != "topk_scores":
-                torch.testing.assert_close(
-                    actual_grad.float(),
-                    expected_grad.float(),
-                    rtol=3e-2,
-                    atol=3e-2,
-                    msg=lambda message, name=name: f"{name}: {message}",
-                )
+            torch.testing.assert_close(
+                actual_grad.float(),
+                expected_grad.float(),
+                rtol=3e-2,
+                atol=(
+                    _score_grad_atol(expected_grad) if name == "topk_scores" else 3e-2
+                ),
+                msg=lambda message, name=name: f"{name}: {message}",
+            )
             self.assertLess(
                 _relative_l2(actual_grad, expected_grad),
                 1e-2,
@@ -5716,6 +5868,18 @@ class DistMoeKernelTest(unittest.TestCase):
                 f"{name} cosine similarity",
             )
         context.close()
+
+    def test_score_grads_match_h3_replay(self) -> None:
+        """Score gradients read from H2 match a backward that rebuilds H3.
+
+        One GPU covers score 0, a tiny score, ``-1`` routes and F that is not a
+        power of two, with saved and with recomputed activations. The output
+        and the other gradients are exact.
+        """
+        dist.init_process_group(
+            backend="fake", store=dist.HashStore(), rank=0, world_size=1
+        )
+        _check_score_grads_match_h3_replay(self)
 
     def test_bf16_clamped_swiglu_matches_reference(self) -> None:
         """Clamped BF16 forward and backward match the PyTorch formula."""
@@ -5759,11 +5923,12 @@ class DistMoeKernelTest(unittest.TestCase):
 
         torch.testing.assert_close(actual_TD, expected_TD, rtol=2e-2, atol=2e-2)
         for actual, expected in zip(inputs, reference_inputs, strict=True):
+            is_score = actual is topk_scores_TK
             torch.testing.assert_close(
                 actual.grad,
                 expected.grad,
                 rtol=3e-2,
-                atol=3e-2,
+                atol=_score_grad_atol(expected.grad) if is_score else 3e-2,
             )
 
     def test_situ_glu_default_and_custom_activation_math(self) -> None:
@@ -5857,11 +6022,12 @@ class DistMoeKernelTest(unittest.TestCase):
 
         torch.testing.assert_close(actual_TD, expected_TD, rtol=2e-2, atol=2e-2)
         for actual, expected in zip(inputs, reference_inputs, strict=True):
+            is_score = actual is topk_scores_TK
             torch.testing.assert_close(
                 actual.grad,
                 expected.grad,
                 rtol=3e-2,
-                atol=3e-2,
+                atol=_score_grad_atol(expected.grad) if is_score else 3e-2,
             )
 
     def test_bf16_situ_glu_excludes_native_swiglu_fusion(self) -> None:
@@ -5937,8 +6103,12 @@ class DistMoeKernelTest(unittest.TestCase):
                         standalone_backward.assert_not_called()
                 torch.testing.assert_close(actual_TD, expected_TD, rtol=2e-2, atol=2e-2)
                 for actual, expected in zip(inputs, reference_inputs, strict=True):
+                    is_score = actual is scores_TK
                     torch.testing.assert_close(
-                        actual.grad, expected.grad, rtol=3e-2, atol=3e-2
+                        actual.grad,
+                        expected.grad,
+                        rtol=3e-2,
+                        atol=_score_grad_atol(expected.grad) if is_score else 3e-2,
                     )
                 self._assert_planner_reset(context.activation_buffer)
 
@@ -5983,11 +6153,12 @@ class DistMoeKernelTest(unittest.TestCase):
 
         torch.testing.assert_close(actual_TD, expected_TD, rtol=2e-2, atol=2e-2)
         for actual, expected in zip(inputs, reference_inputs, strict=True):
+            is_score = actual is topk_scores_TK
             torch.testing.assert_close(
                 actual.grad,
                 expected.grad,
                 rtol=3e-2,
-                atol=3e-2,
+                atol=_score_grad_atol(expected.grad) if is_score else 3e-2,
             )
 
     def test_bf16_inference_block_major_weights_match_row_major(self) -> None:
@@ -6743,6 +6914,8 @@ class DistMoeTwoRankTest(unittest.TestCase):
                         block_scaled.format, direction
                     )
                 rtol, atol, rel_l2, cosine = grad_tolerance
+                if block_scaled is None and name == "topk_scores":
+                    atol = _score_grad_atol(expected_grad)
                 if check_elementwise:
                     torch.testing.assert_close(
                         actual_grad.float(),
@@ -7066,6 +7239,15 @@ class DistMoeTwoRankTest(unittest.TestCase):
             with self.subTest(tensor=name):
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         context.close()
+
+    @with_comms
+    def test_score_grads_match_h3_replay_over_peer_paths(self) -> None:
+        """Score gradients that a peer writes match a backward that rebuilds H3.
+
+        Each rank writes into the other rank's combine rows, and the owner reads
+        them after the final barrier. The other gradients are exact.
+        """
+        _check_score_grads_match_h3_replay(self)
 
     @with_comms
     def test_fully_padded_rank_exercises_peer_paths(self) -> None:
